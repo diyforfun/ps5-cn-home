@@ -7,7 +7,7 @@
 - `dist/ps5-chs-home.elf` — 简体中文（zh-Hans，语言 ID `11`）
 - `dist/ps5-cht-home.elf` — 繁体中文（zh-Hant，语言 ID `10`）
 
-发送一次即可：切换语言 → 约 0.5～1.5 秒后自动回到 PS5 主页，成功路径不弹通知。
+发送一次即可：切换语言 → 自动回到 PS5 主页，成功路径不弹通知。手动发送时约 0.5～1.5 秒；放在 autoload（尤其第一项）时，语言切换会触发 ShellUI 重载，回主页会延后到重载完成后（最多约 5 秒）。
 
 ## 原理
 
@@ -30,7 +30,7 @@ sceShellUIUtilInitialize()
 sceShellUIUtilLaunchByUri("pshomeui:navigateToHome?bootCondition=psButton", {size, userId})
 ```
 
-若 ShellUI 正处于重载导致首次 URI 被忽略，会每 250ms 重试，最多 3 次；全部失败才回退到弱引用的 `sceSystemServiceNavigateToGoHome()`。v1 中直接调用后者在 payload 进程 context 下会被 ShellUI 忽略，因此改用这条 etaHEN / LightningMods 系的路径。
+语言切换会让 ShellUI 重载，重载期间 URI 可能被吞掉或返回 0 却没导航。因此采用**长窗口幂等补发**：切换后每 400ms 重新读取前台用户、重新初始化并再发一次 URI，共 12 次（约 5 秒），哪一次落在重载完成之后就生效；手动发送时第一次即生效，后续重复无副作用。全部失败才回退到弱引用的 `sceSystemServiceNavigateToGoHome()`。这条 etaHEN / LightningMods 系的路径解决了早期直接调用 `sceSystemServiceNavigateToGoHome()` 在 payload 进程 context 下被 ShellUI 忽略的问题。
 
 实现基于 [owendswang/ps5-syslang](https://github.com/owendswang/ps5-syslang) 的 ShellUI 注入与 Mono hook；返回主页机制参考 etaHEN / LightningMods 经 ps5-unified-autoloader、ps5-payload-manager 整理的实现。
 
@@ -38,15 +38,15 @@ sceShellUIUtilLaunchByUri("pshomeui:navigateToHome?bootCondition=psButton", {siz
 
 ```
 ps5-chs-home.elf
-  SHA-256: 556c5a79b337a20eacca07ac04f73c11f19f8ac6764f7f41a517367d82bbbb44
+  SHA-256: 9d8440ea778ed14decf66acc3397dfa8b5fbff0f623805903c84e58ced792bc2
   大小:    191744 bytes
 
 ps5-cht-home.elf
-  SHA-256: 266b355a74bf86e8636a57146f9e4df1c411909ada7f5c4415bb7ba01cc05dcd
+  SHA-256: c9f307604a71461d2319d7e1265939f41ac0315ad0ee0361a1185d05412eb85c
   大小:    191744 bytes
 
 架构: ELF64 x86-64, PIE, dynamically linked
-版本: v0.1（简繁双版本 / URI 返主页 / 0.5s / 静默）
+版本: v0.2（简繁双版本 / 长窗口幂等返主页 / 兼容 autoload / 静默）
 ```
 
 ## 使用
@@ -55,7 +55,7 @@ ps5-cht-home.elf
 2. 发送想要的 payload：
    - 简体：`ps5-chs-home.elf`
    - 繁体：`ps5-cht-home.elf`
-3. 成功时没有提示：约 0.5～1.5 秒后界面自动回到 PS5 主页。
+3. 成功时没有提示：界面会自动回到 PS5 主页（手动约 0.5～1.5 秒；autoload 最多约 5 秒）。
    - `PS5 SysLang: 已经是简体中文 / 已經是繁體中文` → 同样会返回主页。
    - 其他提示（如 `SceShellUI not found`、`hook failed`、`切换完成，请按 PS 键返回主页`）→ 出现问题，请查看屏幕提示。
 4. 切换过程中可能出现短暂黑屏或 ShellUI 报错，上游工具说明“最终仍会成功”，请勿立即断电或重复连发。
@@ -80,7 +80,7 @@ make
 
 Makefile 固定 `LANGUAGES ?= zh-Hans:11 zh-Hant:10`，链接了 `-lSceUserService`，并去掉了 SDK wrapper 在 LLVM 18 下会误报的 `-nostartfiles` 参数。
 
-返回主页时序可用编译参数调整，例如更保守的 1 秒起步、5 次重试：在 Makefile 的 `BUILD_FLAGS` 行追加 `-DHOME_DELAY_US=1000000 -DHOME_RETRIES=5` 再 `make`（或直接修改 `src/loader.c` 顶部的默认值）。
+返回主页时序可用编译参数调整：起始延时 `HOME_DELAY_US`（默认 500000，即 0.5 秒）、重试次数 `HOME_RETRIES`（默认 12）、重试间隔 `HOME_RETRY_INTERVAL_US`（默认 400000，即 0.4 秒）。例如想延长到约 8 秒窗口，在 Makefile 的 `BUILD_FLAGS` 行追加 `-DHOME_RETRIES=20` 再 `make`（或直接修改 `src/loader.c` 顶部的默认值）。总窗口约为 `HOME_DELAY_US + HOME_RETRIES × HOME_RETRY_INTERVAL_US`。
 
 ## 授权
 
