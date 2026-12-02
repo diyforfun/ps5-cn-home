@@ -1,0 +1,99 @@
+PS5_HOST ?= ps5
+PS5_PORT ?= 9021
+
+PS5_PAYLOAD_SDK ?= /opt/ps5-payload-sdk
+include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
+
+LANGUAGES ?= zh-Hans:11 zh-Hant:10
+BUILD_DIR ?= build
+INTERMEDIATE_DIR ?= hook-build
+lang_code = $(word 1,$(subst :, ,$(1)))
+lang_id = $(word 2,$(subst :, ,$(1)))
+ELFS := $(foreach lang,$(LANGUAGES),$(BUILD_DIR)/syslang-$(call lang_code,$(lang)).elf)
+HOOK_ELFS := $(foreach lang,$(LANGUAGES),$(INTERMEDIATE_DIR)/shellui-hook-$(call lang_code,$(lang)).elf)
+EMBEDDEDS := $(foreach lang,$(LANGUAGES),$(INTERMEDIATE_DIR)/shellui-hook-$(call lang_code,$(lang)).c)
+ELFLDR_DIR ?= third_party/elfldr
+HOST_CC ?= cc
+
+SYSLANG_DEBUG ?= 0
+SYSLANG_LOGGING ?= $(SYSLANG_DEBUG)
+SYSLANG_DIAGNOSTIC ?= 0
+BUILD_CONFIG := $(INTERMEDIATE_DIR)/.syslang-config-$(SYSLANG_DEBUG)-$(SYSLANG_LOGGING)-$(SYSLANG_DIAGNOSTIC)
+BUILD_FLAGS := -O0 -DSYSLANG_LOGGING=$(SYSLANG_LOGGING) -DSYSLANG_DIAGNOSTIC=$(SYSLANG_DIAGNOSTIC)
+ifeq ($(SYSLANG_DEBUG),1)
+BUILD_FLAGS += -g
+else
+BUILD_FLAGS += -g0 -Wl,--strip-debug
+endif
+
+CXXFLAGS := -Wall -Werror $(BUILD_FLAGS) -std=c++17 -Isrc
+CFLAGS := -Wall -Werror $(BUILD_FLAGS) -I$(ELFLDR_DIR)
+HOOK_FLAGS := -nostdlib -shared -fPIC -ffreestanding -fno-exceptions -fno-rtti -fvisibility=hidden -Wl,-T,src/hook.ld -Wl,-Bsymbolic -Wl,--no-undefined
+LDLIBS := -lSceSystemService -lSceUserService -lkernel_sys
+
+DIST_DIR ?= dist
+DIST_ELF := $(DIST_DIR)/ps5-chs-home.elf
+
+all: $(ELFS)
+	mkdir -p $(DIST_DIR)
+	cp $(BUILD_DIR)/syslang-zh-Hans.elf $(DIST_ELF)
+	cp $(BUILD_DIR)/syslang-zh-Hant.elf $(DIST_DIR)/ps5-cht-home.elf
+
+.SECONDARY: $(HOOK_ELFS) $(EMBEDDEDS)
+
+$(BUILD_DIR):
+	mkdir -p $@
+
+$(INTERMEDIATE_DIR):
+	mkdir -p $@
+
+$(BUILD_CONFIG): | $(INTERMEDIATE_DIR)
+	rm -f $(INTERMEDIATE_DIR)/.syslang-config-*
+	touch $@
+
+define BUILD_LANGUAGE
+$(INTERMEDIATE_DIR)/shellui-hook-$(call lang_code,$(1)).elf: src/main.cpp src/hook_args.h src/syslang_log.h src/hook.ld Makefile $(BUILD_CONFIG) | $(INTERMEDIATE_DIR)
+	$$(CXX) $$(CXXFLAGS) $$(HOOK_FLAGS) -DLANGUAGE_ID=$(call lang_id,$(1)) -o $$@ $$(filter %.cpp,$$^)
+
+$(INTERMEDIATE_DIR)/shellui-hook-$(call lang_code,$(1)).c: $(INTERMEDIATE_DIR)/shellui-hook-$(call lang_code,$(1)).elf
+	xxd -i -n shellui_hook_elf $$< > $$@
+
+$(BUILD_DIR)/syslang-$(call lang_code,$(1)).elf: src/loader.c src/hook_args.h src/syslang_log.h $(INTERMEDIATE_DIR)/shellui-hook-$(call lang_code,$(1)).c $$(ELFLDR_DIR)/elfldr.c $$(ELFLDR_DIR)/elfldr.h $$(ELFLDR_DIR)/log.h $$(ELFLDR_DIR)/pt.c $$(ELFLDR_DIR)/pt.h $$(ELFLDR_DIR)/thread_bootstrap.S $$(ELFLDR_DIR)/thread_bootstrap.h Makefile $(BUILD_CONFIG) | $(BUILD_DIR)
+	$$(CC) $$(CFLAGS) -DLANGUAGE_ID=$(call lang_id,$(1)) -o $$@ $$(filter %.c %.S,$$^) $$(LDLIBS)
+endef
+
+$(foreach lang,$(LANGUAGES),$(eval $(call BUILD_LANGUAGE,$(lang))))
+
+clean:
+	rm -rf $(BUILD_DIR) $(INTERMEDIATE_DIR)
+
+test: $(BUILD_DIR)/syslang-zh-Hans.elf
+	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $^
+
+$(BUILD_DIR)/syslang-probe.elf: diagnostics/probe.c src/syslang_log.h $(ELFLDR_DIR)/elfldr.c $(ELFLDR_DIR)/pt.c $(ELFLDR_DIR)/thread_bootstrap.S $(ELFLDR_DIR)/thread_bootstrap.h Makefile $(BUILD_CONFIG) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(filter %.c %.S,$^) $(LDLIBS) -lSceRegMgr
+
+$(BUILD_DIR)/test-bootstrap: diagnostics/test_bootstrap.c diagnostics/test_bootstrap.S $(ELFLDR_DIR)/thread_bootstrap.S $(ELFLDR_DIR)/thread_bootstrap.h | $(BUILD_DIR)
+	$(HOST_CC) -Wall -Werror -O2 -mavx -I$(ELFLDR_DIR) $(filter-out %.h,$^) -o $@
+
+.PHONY: check-bootstrap
+check-bootstrap: $(BUILD_DIR)/test-bootstrap
+	$<
+
+$(BUILD_DIR)/test-pt: diagnostics/test_pt.c diagnostics/test_pt_platform.h $(ELFLDR_DIR)/pt.c src/syslang_log.h | $(BUILD_DIR)
+	$(HOST_CC) -Wall -Werror -O2 -DSYSLANG_LOGGING=1 diagnostics/test_pt.c -o $@
+
+.PHONY: check-pt
+check-pt: $(BUILD_DIR)/test-pt
+	$<
+
+$(BUILD_DIR)/test-injection: tests/test_injection.c tests/injection_platform.h $(ELFLDR_DIR)/elfldr.c $(ELFLDR_DIR)/elfldr.h $(ELFLDR_DIR)/thread_bootstrap.S $(ELFLDR_DIR)/thread_bootstrap.h src/hook_args.h src/syslang_log.h | $(BUILD_DIR)
+	$(HOST_CC) -Wall -Werror -O2 -I$(ELFLDR_DIR) tests/test_injection.c $(ELFLDR_DIR)/thread_bootstrap.S -o $@
+
+.PHONY: check-injection
+check-injection: $(BUILD_DIR)/test-injection
+	$<
+
+.PHONY: check-hook
+check-hook: $(HOOK_ELFS)
+	python3 tests/check_hook.py $(HOOK_ELFS)
