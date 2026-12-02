@@ -46,7 +46,7 @@ ps5-cht-home.elf
   大小:    191744 bytes
 
 架构: ELF64 x86-64, PIE, dynamically linked
-版本: v1.2（简繁双版本 / URI 返主页 / 0.5s / 静默）
+版本: v0.1（简繁双版本 / URI 返主页 / 0.5s / 静默）
 ```
 
 ## 使用
