@@ -43,14 +43,22 @@ __attribute__((weak)) extern int sceSystemServiceNavigateToGoHome(void);
 #define LANGUAGE_ID 11
 #endif
 
-/* Short pause so the language reload has started; then retry the URI a few
- * times at 250ms intervals. Fast enough to feel instant, robust enough to
- * survive ShellUI being mid-reload. */
+/* Returning home right after a language change is racy: ChangeSystemLanguage
+ * makes ShellUI reload, and during that window URI requests are swallowed.
+ * Manual sends land while ShellUI is stable so a short burst was enough, but
+ * autoload (especially as the first entry) runs while ShellUI is still coming
+ * up. So keep re-sending the same idempotent "go home" URI over a longer
+ * window, refreshing the foreground user each time (it may not be ready at
+ * first). The first successful navigation is instant; later repeats are
+ * harmless because the payload is already on the home screen. */
 #ifndef HOME_DELAY_US
 #define HOME_DELAY_US 500000
 #endif
 #ifndef HOME_RETRIES
-#define HOME_RETRIES 3
+#define HOME_RETRIES 12
+#endif
+#ifndef HOME_RETRY_INTERVAL_US
+#define HOME_RETRY_INTERVAL_US 400000
 #endif
 
 #if LANGUAGE_ID < 0 || LANGUAGE_ID > 30
@@ -158,20 +166,26 @@ static void return_to_home(void)
         (int (*)(const char *, SceShellUIUtilLaunchByUriParam*))kernel_dynlib_dlsym(
         -1, (uint32_t)module, "sceShellUIUtilLaunchByUri");
     if (initialize && launch_by_uri) {
-      SceShellUIUtilLaunchByUriParam param;
-      memset(&param, 0, sizeof(param));
-      param.size = sizeof(param);
-      (void)initialize();
       (void)sceUserServiceInitialize(NULL);
-      if (sceUserServiceGetForegroundUser((int *)&param.userId) ||
-          param.userId == 0 || param.userId == (uint32_t)-1) {
-        (void)sceUserServiceGetInitialUser((int *)&param.userId);
-      }
 
+      /* Do NOT stop on the first zero return. During ShellUI's language
+       * reload the URI can be accepted (0) yet dropped, or the foreground
+       * user can still be 0. Re-read the user and re-send over the whole
+       * window so whichever retry lands after the reload completes wins. */
       for (int attempt = 0; attempt < HOME_RETRIES; ++attempt) {
-        if (launch_home_uri(launch_by_uri, &param) == 0) return;
-        usleep(250000);
+        (void)initialize();
+
+        SceShellUIUtilLaunchByUriParam param;
+        memset(&param, 0, sizeof(param));
+        param.size = sizeof(param);
+        if (sceUserServiceGetForegroundUser((int *)&param.userId) ||
+            param.userId == 0 || param.userId == (uint32_t)-1) {
+          (void)sceUserServiceGetInitialUser((int *)&param.userId);
+        }
+        (void)launch_home_uri(launch_by_uri, &param);
+        usleep(HOME_RETRY_INTERVAL_US);
       }
+      return;
     }
   }
 
